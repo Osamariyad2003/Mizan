@@ -57,7 +57,7 @@ class RetrievedChunk:
         return ", ".join(bits) or "n/a"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "chunk_id": self.chunk.chunk_id,
             "source": self.chunk.source,
             "location": self.location,
@@ -68,20 +68,53 @@ class RetrievedChunk:
             "rerank_score": self.rerank_score,
             "text": self.chunk.text,
         }
+        for key in ("jurisdiction", "instrument_type", "language", "binding_status"):
+            val = self.chunk.metadata.get(key)
+            if val:
+                payload[key] = val
+        return payload
 
 
 ChunkFilter = Callable[[Chunk], bool]
 
 
-def make_filter(source: str | None = None, fmt: str | None = None) -> ChunkFilter | None:
-    """Build a chunk predicate from the common CLI-level filters."""
-    if not source and not fmt:
+def _parse_filter_values(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def make_filter(
+    source: str | None = None,
+    fmt: str | None = None,
+    jurisdiction: str | None = None,
+    instrument_type: str | None = None,
+    language: str | None = None,
+    binding_status: str | None = None,
+) -> ChunkFilter | None:
+    """Build a chunk predicate from CLI / API filters."""
+    sources = _parse_filter_values(source)
+    jurs = _parse_filter_values(jurisdiction)
+    types = _parse_filter_values(instrument_type)
+    langs = _parse_filter_values(language)
+    statuses = _parse_filter_values(binding_status)
+    if not (sources or fmt or jurs or types or langs or statuses):
         return None
 
     def predicate(chunk: Chunk) -> bool:
-        if source and source.lower() not in chunk.source.lower():
-            return False
+        if sources:
+            src_lower = chunk.source.lower()
+            if not any(s in src_lower for s in sources):
+                return False
         if fmt and chunk.metadata.get("format") != fmt:
+            return False
+        if jurs and str(chunk.metadata.get("jurisdiction", "")).lower() not in jurs:
+            return False
+        if types and str(chunk.metadata.get("instrument_type", "")).lower() not in types:
+            return False
+        if langs and str(chunk.metadata.get("language", "")).lower() not in langs:
+            return False
+        if statuses and str(chunk.metadata.get("binding_status", "")).lower() not in statuses:
             return False
         return True
 

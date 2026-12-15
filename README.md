@@ -1,7 +1,9 @@
-# RAG system
+# RAG system (Mizan / ميزان)
 
 Retrieval-augmented generation over local documents: hybrid dense + BM25
 retrieval, offset-tracked chunks, and cited answers from Gemini or Claude.
+
+![Mizan Web Application](docs/screenshots/mizan_answer.png)
 
 Indexing and search run entirely locally — no API key, no network after the
 first model download. A key is needed only to *generate* answers, from either
@@ -164,6 +166,31 @@ retrieval:
   candidates by reading question and passage together, then as many passages
   as fit in `RAG_CONTEXT_TOKENS` (4,000) go to the model — about ten articles.
 
+## International laws
+
+International treaties, charters, conventions, and model laws in
+`documents/international/` are indexed alongside domestic legislation:
+
+- **Multilingual article & section splitting.** `rag/legal.py` detects English
+  and international headings (`Article 1`, `Article IV`, `Art. 5 bis`,
+  `Section 12`, `Rule 7`, `§ 4`) as well as Arabic `المادة` headings, and
+  labels `Preamble` blocks explicitly. `Chunk.location` uses the instrument's
+  unit (`Article` vs `المادة`).
+- **Safe mixed-language chunk sizing.** When `RAG_CHUNK_TOKENS=1200` is set for
+  Arabic corpora, non-Arabic passages are automatically capped below
+  `RAG_EMBED_MAX_TOKENS` (480 tokens) so English/French treaties are never
+  silently truncated by `bge-m3`.
+- **Metadata manifests (`_manifest.json` / `.meta.json`).** Sidecar metadata
+  supplies `jurisdiction`, `instrument_type`, `language`, `binding_status`,
+  `effective_date`, and `short_title` (skipped as content by `discover()`).
+- **Filtering & hierarchy-aware answers.** Filter by `--jurisdiction`,
+  `--type`, and `--lang` in CLI/HTTP/UI, and select `--framework`
+  (`auto | jordan | international | comparative`) in `case` mode. Prompts
+  distinguish binding treaties, declarations/model laws, and national statutes.
+- **Cross-lingual BM25 expansion.** Query-side expansion maps common treaty
+  acronyms (`VCLT`, `CISG`, `UDHR`, `ICCPR`, `UNCLOS`, `NYC`, `UNCITRAL`) and
+  key Arabic ↔ English legal terms without polluting the index.
+
 ## Commands
 
 | Command | What it does |
@@ -202,19 +229,37 @@ for delta in stream:
     print(delta, end="")
 ```
 
-## HTTP API
+## Web UI & HTTP API
 
 ```bash
 python -m rag serve --port 8000     # then open http://127.0.0.1:8000
 ```
 
-Opening the root URL gives a **test page**: a question box, an *Ask* button
-(streams the answer, with each `[n]` clickable to jump to the passage it cites)
-and a *Search* button that retrieves passages without using an API key. Each
-passage shows its law and article, its dense / BM25 / rerank scores, and the
-timing. Arabic renders right-to-left properly here, which a Windows terminal
-cannot do. The page is one self-contained file, [rag/web/index.html](rag/web/index.html),
-with no CDN, so it works offline; example questions come from the evaluation set.
+Opening the root URL launches **Mizan (ميزان)**, a self-contained web interface with full Arabic right-to-left support:
+
+![Mizan Web Application - Cited Legal Answer](docs/screenshots/mizan_answer.png)
+
+### Features & Capabilities
+
+- **Cited Legal Answers**: Stream answers in real time with interactive citation badges (`[1]`, `[2]`). Clicking any citation scrolls directly to and highlights the corresponding source article.
+- **Evidence Cards**: Each retrieved candidate shows its legal source document, article number, page number, and retrieval score breakdown (`semantic`, `keyword`, and `rerank`).
+- **Direct Search (No LLM Required)**: Use **ابحث فقط** to query the indexed corpus directly using hybrid dense + BM25 retrieval without spending LLM tokens or needing an API key.
+
+<details>
+<summary>📸 Direct Search Mode Screenshot</summary>
+
+![Mizan Direct Search Mode](docs/screenshots/mizan_search.png)
+
+</details>
+
+<details>
+<summary>📸 Initial Dashboard View Screenshot</summary>
+
+![Mizan Home View](docs/screenshots/mizan_home.png)
+
+</details>
+
+Arabic renders right-to-left natively in the browser, which Windows terminals cannot do. The frontend is entirely self-contained in [rag/web/index.html](rag/web/index.html) with zero external CDN dependencies, so it works completely offline; example questions come from the evaluation set.
 
 | Endpoint | |
 |---|---|
@@ -292,6 +337,35 @@ article lookups 3/3. Things that were tried and measured *worse* were left
 out: packing short articles together, `multilingual-e5-large` (71% ranked
 first after reranking), and the reranker at full precision (same quality as
 int8 at 2.3× the latency).
+
+### Judging the answers
+
+Retrieval metrics say whether the right passage reached the model; they say
+nothing about what the model then wrote. `--judge` closes that gap: it runs the
+full pipeline on each question and asks the configured model to rate the result
+on three 1-5 scales -- context relevance (did the passages contain what the
+question needed), groundedness (does every claim trace to those passages), and
+answer relevance (was the whole question addressed).
+
+```bash
+python eval/evaluate.py --judge --judge-limit 10            # score 10 answers
+python eval/evaluate.py --judge --judge-rerank --judge-out eval/verdicts.jsonl
+python eval/evaluate.py --dataset eval/international_questions.jsonl --modes hybrid "hybrid + rerank"
+python eval/evaluate.py --judge --judge-provider claude     # independent judge model
+```
+
+The report gives the mean, the minimum and the count of scores at or below 2
+per criterion, the share of answers the judge passed, and the reasons behind
+every failure. It also prints how often the expected passage was actually
+retrieved, and flags answers the judge called well-grounded *without* it --
+usually a stale expectation in the dataset, sometimes a judge being generous.
+
+A dataset row may carry a `reference_answer`; the judge is shown it, and a row
+with nothing else is scored by `--judge` only and skipped by the retrieval
+metrics. Two API calls per question (one to answer, one to score), so
+`--judge-limit` is worth using while iterating. The scores come from a model
+that shares the generator's blind spots: they are a regression signal between
+runs of the same rubric, not ground truth.
 
 ## Design notes
 
@@ -407,5 +481,4 @@ quietly becoming a document that claims more than it covers.
   concurrently will have one overwrite the other; a running `serve` alongside
   `ingest` is fine, but it keeps serving the index it loaded at startup until
   restarted.
-# Mizan
 

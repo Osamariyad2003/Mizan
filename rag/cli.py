@@ -113,6 +113,9 @@ def search(
     index_dir: Optional[str] = typer.Option(None, "--index"),
     source: Optional[str] = typer.Option(None, "--source", help="Only chunks whose path contains this."),
     fmt: Optional[str] = typer.Option(None, "--format", help="Only this document format, e.g. pdf."),
+    jurisdiction: Optional[str] = typer.Option(None, "--jurisdiction", "-j", help="Filter by jurisdiction, e.g. jordan, international."),
+    instrument_type: Optional[str] = typer.Option(None, "--type", help="Filter by instrument type, e.g. treaty, statute."),
+    language: Optional[str] = typer.Option(None, "--lang", help="Filter by language, e.g. ar, en."),
     rerank: Optional[bool] = typer.Option(None, "--rerank/--no-rerank", help="Reorder results with the reranker (default: on)."),
     full: bool = typer.Option(False, "--full", help="Print whole chunks."),
     as_json: bool = typer.Option(False, "--json"),
@@ -120,7 +123,10 @@ def search(
     """Retrieve chunks without generating an answer. Needs no API key."""
     rag = _pipeline(index_dir, top_k=top_k)
     _warn_if_stale(rag)
-    hits = rag.search(query, top_k=top_k, chunk_filter=make_filter(source, fmt), rerank=rerank)
+    chunk_filter = make_filter(
+        source, fmt, jurisdiction=jurisdiction, instrument_type=instrument_type, language=language
+    )
+    hits = rag.search(query, top_k=top_k, chunk_filter=chunk_filter, rerank=rerank)
 
     if as_json:
         # Plain stdout, not console.print_json: rich wraps long values to the
@@ -144,6 +150,85 @@ def search(
 
 
 @app.command()
+def case(
+    narrative: str = typer.Argument(None, help="The case, in the user's own words. Omit to read from stdin."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Passages per issue (default: 8)."),
+    index_dir: Optional[str] = typer.Option(None, "--index"),
+    model: Optional[str] = typer.Option(None, "--model"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="gemini | claude | openrouter."),
+    framework: str = typer.Option("auto", "--framework", "-f", help="auto | jordan | international | comparative."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Analyse a case narrative: issues, applicable articles, what is missing.
+
+    Costs one model call to structure the narrative, one per issue, and one to
+    summarise -- so a six-issue case is eight calls. Pipe a file in to avoid
+    quoting a long narrative on the command line:
+
+        python -m rag case < case.txt
+    """
+    from .case import analyse_case, domain_for
+
+    text = narrative if narrative else sys.stdin.read()
+    if not text or len(text.strip()) < 20:
+        console.print("[red]Give a narrative of at least 20 characters.[/red]")
+        raise typer.Exit(1)
+
+    rag = _pipeline(index_dir, top_k=top_k, model=model, provider=provider)
+    _warn_if_stale(rag)
+
+    if as_json:
+        analysis = analyse_case(rag, text, top_k=top_k, framework=framework)
+        print(json.dumps(analysis.to_dict(), ensure_ascii=False))
+        if analysis.error:
+            raise typer.Exit(1)
+        return
+
+    def progress(event: str, payload: dict) -> None:
+        if event == "intake":
+            console.print(f"[dim]domain:[/dim] {escape(payload.get('domain_label', ''))}")
+            for i, question in enumerate(payload.get("issues", []), 1):
+                console.print(f"  [dim]{i}.[/dim] {escape(question)}")
+            console.print()
+        elif event == "finding":
+            mark = "[yellow]no basis[/yellow]" if payload.get("insufficient") else "[green]grounded[/green]"
+            console.print(f"[dim]({payload['n']}/{payload['total']})[/dim] {mark} {escape(payload['question'])}")
+
+    with console.status("Reading the case..."):
+        analysis = analyse_case(rag, text, top_k=top_k, progress=progress, framework=framework)
+    if analysis.error:
+        console.print(f"[red]{escape(analysis.error)}[/red]")
+        raise typer.Exit(1)
+
+    for n, finding in enumerate(analysis.findings, 1):
+        head = f"{n}. {finding.issue.question}"
+        if finding.error:
+            console.print(Panel(escape(finding.error), title=escape(head), border_style="red"))
+            continue
+        gap = chr(10)
+        body = finding.analysis or "(لا تحليل)"
+        if finding.articles:
+            body += gap + gap + "[dim]" + escape("، ".join(finding.articles)) + "[/dim]"
+        if finding.deadline:
+            body += gap + "[dim]مدة: " + escape(finding.deadline) + "[/dim]"
+        console.print(Panel(
+            body,
+            title=escape(head),
+            border_style="yellow" if finding.insufficient else "green",
+        ))
+
+    if analysis.position:
+        console.print(Panel(analysis.position, title="الموقف", border_style="cyan"))
+    for title, items in (("وقائع ناقصة", analysis.missing_facts),
+                         ("مستندات", analysis.documents),
+                         ("قوانين غير مفهرسة", analysis.laws_not_indexed)):
+        if items:
+            console.print(f"[bold]{title}[/bold]")
+            for item in items:
+                console.print(f"  - {escape(item)}")
+
+
+@app.command()
 def ask(
     question: str = typer.Argument(..., help="Question to answer from the indexed documents."),
     top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Max passages (default: fill the token budget)."),
@@ -152,6 +237,9 @@ def ask(
     provider: Optional[str] = typer.Option(None, "--provider", help="gemini | claude | openrouter (default: whichever has a key)."),
     source: Optional[str] = typer.Option(None, "--source"),
     fmt: Optional[str] = typer.Option(None, "--format"),
+    jurisdiction: Optional[str] = typer.Option(None, "--jurisdiction", "-j", help="Filter by jurisdiction, e.g. jordan, international."),
+    instrument_type: Optional[str] = typer.Option(None, "--type", help="Filter by instrument type, e.g. treaty, statute."),
+    language: Optional[str] = typer.Option(None, "--lang", help="Filter by language, e.g. ar, en."),
     rerank: Optional[bool] = typer.Option(None, "--rerank/--no-rerank", help="Reorder results with the reranker (default: on)."),
     show_sources: bool = typer.Option(True, "--sources/--no-sources"),
     as_json: bool = typer.Option(False, "--json"),
@@ -159,7 +247,9 @@ def ask(
     """Answer a question using the indexed documents, with citations."""
     rag = _pipeline(index_dir, top_k=top_k, model=model, rerank=rerank, provider=provider)
     _warn_if_stale(rag)
-    chunk_filter = make_filter(source, fmt)
+    chunk_filter = make_filter(
+        source, fmt, jurisdiction=jurisdiction, instrument_type=instrument_type, language=language
+    )
 
     if as_json:
         try:
@@ -267,6 +357,10 @@ def stats(index_dir: Optional[str] = typer.Option(None, "--index")) -> None:
     for key in ("index_dir", "sources", "chunks", "tokens", "avg_chunk_tokens", "embedder", "dim"):
         table.add_row(key, str(info.get(key)))
     table.add_row("formats", ", ".join(f"{k}:{v}" for k, v in sorted(info["by_format"].items())) or "-")
+    if info.get("by_jurisdiction"):
+        table.add_row("jurisdictions", ", ".join(f"{k}:{v}" for k, v in sorted(info["by_jurisdiction"].items())))
+    if info.get("by_language"):
+        table.add_row("languages", ", ".join(f"{k}:{v}" for k, v in sorted(info["by_language"].items())))
     table.add_row("retrieval", "dense + bm25" if info["dense"] else "bm25 only")
 
     answers = (
@@ -301,9 +395,19 @@ def sources(index_dir: Optional[str] = typer.Option(None, "--index")) -> None:
     table = Table(show_header=True, header_style="dim", box=None, padding=(0, 2, 0, 0))
     table.add_column("Source")
     table.add_column("Format")
+    table.add_column("Jurisdiction")
+    table.add_column("Type")
+    table.add_column("Lang")
     table.add_column("Chunks", justify="right")
     for source, meta in sorted(rag.store.sources.items()):
-        table.add_row(source, str(meta.get("format", "-")), str(meta.get("chunks", 0)))
+        table.add_row(
+            source,
+            str(meta.get("format", "-")),
+            str(meta.get("jurisdiction", "-")),
+            str(meta.get("instrument_type", "-")),
+            str(meta.get("language", "-")),
+            str(meta.get("chunks", 0)),
+        )
     console.print(table)
 
 

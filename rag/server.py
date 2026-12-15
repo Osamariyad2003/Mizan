@@ -21,13 +21,17 @@ import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any, AsyncIterator, Iterator
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .case import analyse_case
 from .config import Config
+from .llm import MissingCredentials
 from .pipeline import RAGPipeline
 from .retriever import make_filter
 
@@ -59,12 +63,28 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_origins = [
+    o.strip()
+    for o in os.environ.get("RAG_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1)
     top_k: int = Field(5, ge=1, le=50)
     source: str | None = None
     format: str | None = None
+    jurisdiction: str | None = None
+    instrument_type: str | None = None
+    language: str | None = None
     # None means "use the configured default" rather than "off".
     rerank: bool | None = None
 
@@ -76,8 +96,26 @@ class AskRequest(BaseModel):
     top_k: int | None = Field(None, ge=1, le=50)
     source: str | None = None
     format: str | None = None
+    jurisdiction: str | None = None
+    instrument_type: str | None = None
+    language: str | None = None
     rerank: bool | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+SSE_TEMPLATE = "event: {event}\ndata: {data}\n\n"
+
+
+def _json(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False)
+
+
+class CaseRequest(BaseModel):
+    # A pasted narrative, not a question: longer, and bounded by the same limit
+    # the engine truncates at so a rejection is explicit rather than silent.
+    narrative: str = Field(..., min_length=20, max_length=6000)
+    top_k: int | None = Field(None, ge=1, le=20)
+    framework: str = "auto"
 
 
 class IngestRequest(BaseModel):
@@ -120,24 +158,29 @@ def app_icon() -> FileResponse:
 def examples(limit: int = 4) -> list[str]:
     """A few questions to click on the test page.
 
-    Taken from the evaluation set when there is one, so the page opens with
-    questions that are known to have answers in the indexed documents.
+    Taken from the evaluation sets when present, mixing domestic and
+    international questions across languages.
     """
-    dataset = Path(__file__).resolve().parent.parent / "eval" / "laws_questions.jsonl"
-    if not dataset.exists():
-        return []
+    eval_dir = Path(__file__).resolve().parent.parent / "eval"
+    datasets = [eval_dir / "laws_questions.jsonl", eval_dir / "international_questions.jsonl"]
     by_kind: dict[str, list[str]] = {}
-    for line in dataset.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for dataset in datasets:
+        if not dataset.exists():
             continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        by_kind.setdefault(row.get("kind", "all"), []).append(row["question"])
-    # One of each kind first, so the page shows the range (Arabic, English,
-    # article lookup) rather than four variations of the same thing.
+        tag = "intl_" if "international" in dataset.name else ""
+        for line in dataset.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("kind") == "edge":
+                continue
+            by_kind.setdefault(f"{tag}{row.get('kind', 'all')}", []).append(row["question"])
+    if not by_kind:
+        return []
     picked: list[str] = []
     for kind in sorted(by_kind):
         picked.extend(by_kind[kind][:1])
@@ -157,13 +200,89 @@ def stats() -> dict[str, Any]:
     return get_pipeline().stats()
 
 
+@app.get("/sources")
+def sources() -> list[dict[str, Any]]:
+    """List indexed documents and their metadata."""
+    rag = get_pipeline()
+    return [
+        {"source": source, **meta}
+        for source, meta in sorted(rag.store.sources.items())
+    ]
+
+
+@app.get("/chunks")
+def list_chunks(
+    doc_id: str | None = None,
+    source: str | None = None,
+    q: str | None = None,
+    offset: int = 0,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """Browse indexed articles/chunks for a specific law or document."""
+    rag = get_pipeline()
+    if not doc_id and not source:
+        raise HTTPException(status_code=422, detail="Provide doc_id or source.")
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    needle = (q or "").strip().lower()
+
+    matched = []
+    for chunk in rag.store.chunks:
+        if doc_id and chunk.doc_id != doc_id:
+            continue
+        if source and source.lower() not in chunk.source.lower():
+            continue
+        if needle:
+            hay = " ".join(
+                str(x)
+                for x in (
+                    chunk.metadata.get("article", ""),
+                    chunk.metadata.get("topic", ""),
+                    chunk.metadata.get("division", ""),
+                    chunk.text,
+                )
+            ).lower()
+            if needle not in hay:
+                continue
+        matched.append(chunk)
+
+    page = matched[offset : offset + limit]
+    return {
+        "total": len(matched),
+        "offset": offset,
+        "limit": limit,
+        "chunks": [
+            {
+                "chunk_id": c.chunk_id,
+                "doc_id": c.doc_id,
+                "source": c.source,
+                "ordinal": c.ordinal,
+                "location": c.location,
+                "article": c.metadata.get("article"),
+                "unit": c.metadata.get("unit"),
+                "topic": c.metadata.get("topic"),
+                "division": c.metadata.get("division"),
+                "pages": c.pages,
+                "text": c.text,
+            }
+            for c in page
+        ],
+    }
+
+
 @app.post("/search")
 def search(req: SearchRequest) -> dict[str, Any]:
     rag = get_pipeline()
     hits = rag.search(
         req.query,
         top_k=req.top_k,
-        chunk_filter=make_filter(req.source, req.format),
+        chunk_filter=make_filter(
+            req.source,
+            req.format,
+            jurisdiction=req.jurisdiction,
+            instrument_type=req.instrument_type,
+            language=req.language,
+        ),
         rerank=req.rerank,
     )
     return {"query": req.query, "results": [h.to_dict() for h in hits]}
@@ -176,7 +295,13 @@ def ask(req: AskRequest) -> dict[str, Any]:
         answer = rag.ask(
             req.question,
             top_k=req.top_k,
-            chunk_filter=make_filter(req.source, req.format),
+            chunk_filter=make_filter(
+                req.source,
+                req.format,
+                jurisdiction=req.jurisdiction,
+                instrument_type=req.instrument_type,
+                language=req.language,
+            ),
             history=req.history,
             rerank=req.rerank,
         )
@@ -192,7 +317,13 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
     hits, stream = rag.ask_stream(
         req.question,
         top_k=req.top_k,
-        chunk_filter=make_filter(req.source, req.format),
+        chunk_filter=make_filter(
+            req.source,
+            req.format,
+            jurisdiction=req.jurisdiction,
+            instrument_type=req.instrument_type,
+            language=req.language,
+        ),
         history=req.history,
         rerank=req.rerank,
     )
@@ -207,6 +338,81 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
             yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
             return
         yield "event: done\ndata: {}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/case")
+def analyse_case_endpoint(req: CaseRequest) -> dict[str, Any]:
+    """Analyse a case narrative: issues, applicable provisions, what is missing."""
+    rag = get_pipeline()
+    kwargs: dict[str, Any] = {"top_k": req.top_k}
+    if req.framework and req.framework != "auto":
+        kwargs["framework"] = req.framework
+    try:
+        analysis = analyse_case(rag, req.narrative, **kwargs)
+    except MissingCredentials as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if analysis.error:
+        raise HTTPException(status_code=502, detail=analysis.error)
+    return analysis.to_dict()
+
+
+@app.post("/case/stream")
+def analyse_case_stream(req: CaseRequest) -> StreamingResponse:
+    """SSE: `intake`, then one `finding` per issue, then `position`, then `done`.
+
+    Issues are analysed one model call at a time, so a whole case takes long
+    enough that a single blocking response would look broken. Events are emitted
+    as each stage finishes.
+    """
+    rag = get_pipeline()
+
+    def events() -> Iterator[str]:
+        queue: list[tuple[str, dict[str, Any]]] = []
+        pending = Event()
+
+        def collect(event: str, payload: dict[str, Any]) -> None:
+            queue.append((event, payload))
+            pending.set()
+
+        result: dict[str, Any] = {}
+
+        def work() -> None:
+            kwargs: dict[str, Any] = {"top_k": req.top_k, "progress": collect}
+            if req.framework and req.framework != "auto":
+                kwargs["framework"] = req.framework
+            try:
+                result["analysis"] = analyse_case(rag, req.narrative, **kwargs)
+            except Exception as exc:  # surfaced to the client as an error event
+                result["error"] = str(exc)
+            finally:
+                result.setdefault("done", True)
+                pending.set()
+
+        worker = Thread(target=work, daemon=True)
+        worker.start()
+        sent = 0
+        while True:
+            pending.wait(timeout=1.0)
+            pending.clear()
+            while sent < len(queue):
+                event, payload = queue[sent]
+                sent += 1
+                yield SSE_TEMPLATE.format(event=event, data=_json(payload))
+            if "done" in result and sent >= len(queue):
+                break
+        if "error" in result:
+            yield SSE_TEMPLATE.format(event="error", data=_json({"detail": result["error"]}))
+            return
+        analysis = result.get("analysis")
+        if analysis is not None:
+            yield SSE_TEMPLATE.format(event="analysis", data=_json(analysis.to_dict()))
+        yield SSE_TEMPLATE.format(event="done", data="{}")
 
     return StreamingResponse(
         events(),

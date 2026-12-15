@@ -31,9 +31,10 @@ SYSTEM_PROMPT = """You answer questions using only the excerpts provided in <con
 Rules:
 - Ground every factual claim in the excerpts. Do not use outside knowledge, and do not fill gaps with plausible-sounding detail.
 - Cite with bracketed numbers matching the excerpt ids, e.g. [2] or [1][4]. Place a citation immediately after the claim it supports.
-- When an excerpt's location names a law and an article, also name them in the answer (e.g. "under Article 61 of the Labour Law [2]"), since that is how legal provisions are referred to. Never cite an article number that does not appear in an excerpt's location or text.
+- When an excerpt's location names a law, treaty, or article/section, also name the jurisdiction/instrument and article in the answer (e.g. "under Article 61 of the Jordanian Labour Law [2]" or "under Article 31 of the Vienna Convention on the Law of Treaties [1]"). Never cite an article number that does not appear in an excerpt's location or text.
+- Respect legal hierarchy and instrument status: clearly distinguish binding international treaties/conventions, non-binding declarations or model laws, and national statutes. Never present a foreign statute or soft-law instrument as binding domestic law unless an excerpt establishes it.
+- If excerpts from different jurisdictions or legal instruments conflict, surface both positions explicitly and note any missing facts about ratification, reservations, or choice of law.
 - If the excerpts do not contain the answer, say so plainly and state what is missing. Do not guess.
-- If the excerpts disagree, surface the disagreement rather than silently picking one.
 - Answer in the language the question was asked in.
 - Be direct. No preamble, no restating the question."""
 
@@ -80,11 +81,16 @@ def format_context(chunks: Sequence[RetrievedChunk]) -> str:
     """Render retrieved chunks as numbered, attributed excerpts."""
     blocks = []
     for i, hit in enumerate(chunks, start=1):
-        blocks.append(
-            f'<excerpt id="{i}" source="{hit.chunk.source}" location="{hit.location}">\n'
-            f"{hit.text}\n"
-            f"</excerpt>"
-        )
+        meta = hit.chunk.metadata
+        attrs = [f'id="{i}"', f'source="{hit.chunk.source}"', f'location="{hit.location}"']
+        for attr, key in (
+            ("jurisdiction", "jurisdiction"),
+            ("type", "instrument_type"),
+            ("status", "binding_status"),
+        ):
+            if meta.get(key):
+                attrs.append(f'{attr}="{meta[key]}"')
+        blocks.append(f"<excerpt {' '.join(attrs)}>\n{hit.text}\n</excerpt>")
     return "<context>\n" + "\n\n".join(blocks) + "\n</context>"
 
 

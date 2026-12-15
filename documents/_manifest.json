@@ -1,0 +1,21 @@
+{
+  "_defaults": {
+    "jurisdiction": "jordan",
+    "instrument_type": "statute",
+    "language": "ar",
+    "binding_status": "national_statute"
+  },
+  "files": {
+    "الدستور-الأردني-مع-كامل-التعديلات-حتى-2022.docx": {
+      "short_title": "الدستور الأردني (مع التعديلات حتى 2022)",
+      "instrument_type": "constitution"
+    },
+    "قانون-الملكية-العقارية-2019.pdf": {
+      "short_title": "قانون الملكية العقارية لسنة 2019"
+    },
+    "نظام-التأمين-الإلزامي-للمركبات-2010.pdf": {
+      "short_title": "نظام التأمين الإلزامي للمركبات لسنة 2010",
+      "instrument_type": "regulation"
+    }
+  }
+}

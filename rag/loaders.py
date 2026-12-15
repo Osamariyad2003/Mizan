@@ -20,6 +20,7 @@ from typing import Callable, Iterable, Iterator
 from .arabic import (
     average_word_length,
     fold_presentation_forms,
+    has_arabic,
     merge_word_breaks,
     official_short_title,
     reverse_word_order,
@@ -28,6 +29,7 @@ from .arabic import (
     visual_to_logical,
     word_order_reversed,
 )
+from .descramble import descramble
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".rst", ".log",
@@ -41,7 +43,7 @@ SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | {
 # Directories that are never worth indexing even when file extensions match.
 SKIP_DIR_NAMES = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".rag_index", "catboost_info", ".idea",
+    ".mypy_cache", ".pytest_cache", ".rag_index", ".next", "catboost_info", ".idea",
 }
 MAX_FILE_BYTES = 32 * 1024 * 1024
 
@@ -79,6 +81,21 @@ class Document:
 
 def doc_id_for(path: Path) -> str:
     return hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+_DOT_SPACE = re.compile(r"[A-Za-z]\.[A-Za-z]")
+
+
+def _repair_dot_spaces(text: str) -> str:
+    """Fix PDFs that encode word spaces as periods ('Recognition.and.enforcement')."""
+    if len(_DOT_SPACE.findall(text)) < 15:
+        return text
+    # ". (a). The.parties." -> " (a) The parties" while keeping sentence ends before newlines/spaces.
+    text = re.sub(r"([,;:])\.(?=[A-Za-z0-9(])", r"\1 ", text)
+    text = re.sub(r"(?<=[A-Za-z0-9)])\.(?=[A-Za-z(])", " ", text)
+    text = re.sub(r"\.\.+", ".", text)
+    text = re.sub(r"(?m)^\s*\.\s+", "", text)
+    return text
 
 
 def _normalize(text: str) -> str:
@@ -132,6 +149,7 @@ def load_pdf(path: Path) -> Document:
     # Decided once per document: a file comes from one producer, and a single
     # page can hold too few sentences to judge on its own.
     reversed_words = word_order_reversed("\n".join(text for _, text in pages))
+    latin_layout = False if reversed_words else _needs_latin_layout(pages)
 
     parts: list[str] = []
     spans: list[tuple[int, int, str]] = []
@@ -143,7 +161,21 @@ def load_pdf(path: Path) -> Document:
             page_text = "\n".join(
                 _order_like_layout(layout_lines, plain_lines) if layout_lines else plain_lines
             )
-        page_text = _normalize(undouble_words(page_text))
+        elif latin_layout:
+            try:
+                layout = reader.pages[page_no - 1].extract_text(extraction_mode="layout") or ""
+            except Exception:
+                layout = ""
+            if layout.strip():
+                page_text = "\n".join(
+                    re.sub(r"[ \t]+", " ", line).strip()
+                    for line in _strip_print_artifacts(layout).splitlines()
+                    if line.strip()
+                )
+        page_text = _normalize(_repair_dot_spaces(undouble_words(page_text)))
+        # Undo this file's glyph scrambling, if it has a table. Done here, before
+        # the page spans are measured, so citations keep pointing at the right page.
+        page_text = descramble(page_text, path)
         if not page_text:
             continue
         block = page_text + "\n\n"
@@ -166,6 +198,17 @@ def load_pdf(path: Path) -> Document:
         metadata=metadata,
         page_spans=spans,
     )
+
+
+_GLUED_EN_HEADING = re.compile(r"\b(?:Article|Section|Rule)\s+\d+[A-Z][a-z]")
+
+
+def _needs_latin_layout(pages: list[tuple[int, str]]) -> bool:
+    """Detect Latin PDFs where plain extraction lost line breaks around headings."""
+    joined = "\n".join(text for _, text in pages)
+    if has_arabic(joined[:4000]):
+        return False
+    return len(_GLUED_EN_HEADING.findall(joined)) >= 3
 
 
 def _layout_lines(page) -> list[str]:
@@ -478,17 +521,147 @@ LOADERS: dict[str, Callable[[Path], Document]] = {
 }
 
 
+_EN_NAMING = re.compile(
+    r"(?:This\s+(?:Convention|Treaty|Charter|Statute|Act|Law|Protocol)\s+may\s+be\s+cited\s+as"
+    r"|Short\s+title\s*[:\-])\s*[\"\u201C']?([^.\"\u201D'\n]{4,100})",
+    re.IGNORECASE,
+)
+_KNOWN_INTL_HEADERS = re.compile(
+    r"^(Charter of the United Nations"
+    r"|Universal Declaration of Human Rights"
+    r"|Vienna Convention on [^\n]{4,80}"
+    r"|United Nations Convention on [^\n]{4,90}"
+    r"|Convention on the Recognition and Enforcement of Foreign Arbitral Awards"
+    r"|International Covenant on [^\n]{4,80}"
+    r"|Rome Statute of the International Criminal Court"
+    r"|Statute of the International Court of Justice"
+    r"|UNCITRAL Model Law on [^\n]{4,80})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AR_CHAR = re.compile(r"[\u0600-\u06FF]")
+
+
+def _international_short_title(text: str, search_chars: int = 8000) -> str | None:
+    head = text[:search_chars]
+    m = _EN_NAMING.search(head)
+    if m:
+        return " ".join(m.group(1).split()).strip(" .\"'")
+    m = _KNOWN_INTL_HEADERS.search(head)
+    if m:
+        return " ".join(m.group(1).split())
+    return None
+
+
+def _load_sidecar_metadata(path: Path) -> dict:
+    """Merge optional ``_manifest.json`` (up to 3 parent dirs) and ``<file>.meta.json``."""
+    merged: dict = {}
+    ancestors = [path.parent, *list(path.parents)[:2]]
+    for directory in reversed(ancestors):
+        manifest = directory / "_manifest.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    defaults = data.get("_defaults")
+                    if isinstance(defaults, dict):
+                        merged.update(defaults)
+                    files = data.get("files") if isinstance(data.get("files"), dict) else data
+                    entry = files.get(path.name) or files.get(path.stem)
+                    if isinstance(entry, dict):
+                        merged.update(entry)
+            except (OSError, json.JSONDecodeError):
+                pass
+    for sidecar in (path.with_suffix(path.suffix + ".meta.json"), path.with_suffix(".meta.json")):
+        if sidecar.is_file():
+            try:
+                data = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
+            except (OSError, json.JSONDecodeError):
+                pass
+    return merged
+
+
+def _infer_language(text: str) -> str:
+    sample = text[:4000]
+    letters = sum(1 for c in sample if c.isalpha())
+    if not letters:
+        return "unknown"
+    ar = len(_AR_CHAR.findall(sample))
+    ratio = ar / letters
+    if ratio >= 0.7:
+        return "ar"
+    if ratio <= 0.15:
+        return "en"
+    return "bilingual"
+
+
+def _infer_legal_metadata(doc: Document, path: Path) -> None:
+    """Fill missing jurisdiction, language, and instrument_type from path/text."""
+    sidecar = _load_sidecar_metadata(path)
+    for key, value in sidecar.items():
+        if value not in (None, ""):
+            doc.metadata[key] = value
+
+    if not doc.metadata.get("language"):
+        doc.metadata["language"] = _infer_language(doc.text)
+
+    parts_lower = {p.lower() for p in path.parts}
+    head = (doc.title + "\n" + doc.text[:6000]).lower()
+    if not doc.metadata.get("jurisdiction"):
+        if "international" in parts_lower:
+            doc.metadata["jurisdiction"] = "international"
+        elif doc.metadata["language"] == "ar" and (
+            "الأردن" in doc.text[:6000]
+            or "الجريدة الرسمية" in doc.text[:6000]
+            or official_short_title(doc.text) is not None
+        ):
+            doc.metadata["jurisdiction"] = "jordan"
+        elif any(
+            kw in head
+            for kw in (
+                "united nations", "vienna convention", "state party", "states parties",
+                "high contracting parties", "rome statute", "uncitral", "arbitral awards",
+                "الأمم المتحدة", "اتفاقية فيينا",
+            )
+        ):
+            doc.metadata["jurisdiction"] = "international"
+        else:
+            doc.metadata["jurisdiction"] = "general"
+
+    if not doc.metadata.get("instrument_type") and doc.metadata.get("jurisdiction") == "international":
+        if "charter" in head or "ميثاق" in head:
+            doc.metadata["instrument_type"] = "charter"
+        elif "declaration" in head or "إعلان" in head:
+            doc.metadata["instrument_type"] = "declaration"
+        elif "model law" in head or "قانون نموذجي" in head:
+            doc.metadata["instrument_type"] = "model_law"
+        elif "statute" in head or "النظام الأساسي" in head:
+            doc.metadata["instrument_type"] = "statute"
+        elif "convention" in head or "covenant" in head or "treaty" in head or "اتفاقية" in head or "عهد" in head:
+            doc.metadata["instrument_type"] = "treaty"
+        else:
+            doc.metadata["instrument_type"] = "international_instrument"
+
+
 def _best_title(doc: Document, path: Path) -> str:
     """Pick the title that citations will show.
 
-    1. A legal instrument's own naming clause, if present.
-    2. Embedded metadata, but only if it says something: export tools often
+    1. Explicit ``short_title`` / ``title`` from sidecar or ``_manifest.json``.
+    2. A legal instrument's own naming clause (Arabic or international).
+    3. Embedded metadata, but only if it says something: export tools often
        stamp every file with their own one-word name.
-    3. The filename, which the user controls.
+    4. The filename, which the user controls.
     """
+    explicit = doc.metadata.get("short_title") or doc.metadata.get("title")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
     official = official_short_title(doc.text)
     if official:
         return official
+    intl = _international_short_title(doc.text)
+    if intl:
+        return intl
     if doc.title and doc.title != path.name and len(doc.title.split()) >= 3:
         return doc.title
     return path.stem.replace("_", " ").strip()
@@ -496,7 +669,7 @@ def _best_title(doc: Document, path: Path) -> str:
 
 # Bump whenever extraction output changes, so cached text from an older loader
 # is never reused.
-EXTRACTOR_VERSION = 4
+EXTRACTOR_VERSION = 6
 
 
 def _extract(path: Path, cache_dir: Path | None) -> Document:
@@ -540,8 +713,13 @@ def _extract(path: Path, cache_dir: Path | None) -> Document:
 def load_document(path: str | Path, cache_dir: str | Path | None = None) -> Document:
     path = Path(path)
     doc = _extract(path, Path(cache_dir) if cache_dir else None)
+    _infer_legal_metadata(doc, path)
     if doc.metadata.get("format") in ("pdf", "docx"):
         doc.title = _best_title(doc, path)
+    else:
+        explicit = doc.metadata.get("short_title") or doc.metadata.get("title")
+        if isinstance(explicit, str) and explicit.strip():
+            doc.title = explicit.strip()
     stat = path.stat()
     doc.metadata.setdefault("bytes", stat.st_size)
     doc.metadata.setdefault("mtime", stat.st_mtime)
@@ -569,6 +747,8 @@ def discover(paths: Iterable[str | Path], recursive: bool = True) -> Iterator[Pa
             if child.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
             if child.name.startswith("~$"):  # Word/Excel lock file, not a document
+                continue
+            if child.name == "_manifest.json" or child.name.endswith(".meta.json"):
                 continue
             try:
                 if child.stat().st_size > MAX_FILE_BYTES:

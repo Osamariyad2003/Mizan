@@ -1,0 +1,24 @@
+{
+  "_defaults": {
+    "domain": "health"
+  },
+  "files": {
+    "قانون-الصحة-العامة-2008.pdf": {
+      "short_title": "قانون الصحة العامة رقم 47 لسنة 2008",
+      "jurisdiction": "jordan",
+      "instrument_type": "statute",
+      "language": "ar",
+      "binding_status": "national_statute",
+      "effective_date": "2008-08-17"
+    },
+    "WHO-FCTC-2003.pdf": {
+      "short_title": "WHO Framework Convention on Tobacco Control (WHO FCTC, 2003)",
+      "jurisdiction": "international",
+      "instrument_type": "treaty",
+      "language": "en",
+      "binding_status": "binding_treaty",
+      "effective_date": "2005-02-27",
+      "treaty_id": "UNTS 2302/166"
+    }
+  }
+}

@@ -379,6 +379,7 @@ class _FakeMessages:
 
 @pytest.fixture
 def claude(monkeypatch, tmp_path):
+    pytest.importorskip("anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     messages = _FakeMessages()
     monkeypatch.setattr("anthropic.Anthropic", lambda *a, **k: SimpleNamespace(messages=messages))

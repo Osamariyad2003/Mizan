@@ -1,0 +1,22 @@
+{
+  "_defaults": {
+    "domain": "sports"
+  },
+  "files": {
+    "نظام-الاتحادات-الرياضية-2021.pdf": {
+      "short_title": "نظام الاتحادات الرياضية الأردنية لسنة 2021",
+      "jurisdiction": "jordan",
+      "instrument_type": "regulation",
+      "language": "ar",
+      "binding_status": "national_statute"
+    },
+    "قانون-اللجنة-الأولمبية-الأردنية-2007.pdf": {
+      "short_title": "قانون اللجنة الأولمبية الأردنية رقم 13 لسنة 2007",
+      "jurisdiction": "jordan",
+      "instrument_type": "statute",
+      "language": "ar",
+      "binding_status": "national_statute",
+      "effective_date": "2007-04-10"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "_defaults": {
+    "domain": "environment"
+  },
+  "files": {
+    "قانون-حماية-البيئة-الأردني.pdf": {
+      "short_title": "Jordan Environmental Protection Law No. 6 of 2017",
+      "jurisdiction": "jordan",
+      "instrument_type": "statute",
+      "language": "en",
+      "binding_status": "national_statute",
+      "effective_date": "2017-05-16"
+    },
+    "Paris-Agreement-2015.pdf": {
+      "short_title": "Paris Agreement on Climate Change (2015)",
+      "jurisdiction": "international",
+      "instrument_type": "treaty",
+      "language": "en",
+      "binding_status": "binding_treaty",
+      "effective_date": "2016-11-04",
+      "treaty_id": "UNTS I-54113"
+    },
+    "UNFCCC-1992.pdf": {
+      "short_title": "UN Framework Convention on Climate Change (UNFCCC, 1992)",
+      "jurisdiction": "international",
+      "instrument_type": "treaty",
+      "language": "en",
+      "binding_status": "binding_treaty",
+      "effective_date": "1994-03-21",
+      "treaty_id": "UNTS 1771/107"
+    },
+    "Jordan-National-Water-Strategy-2023-2040.pdf": {
+      "short_title": "Jordan National Water Strategy (2023–2040)",
+      "jurisdiction": "jordan",
+      "instrument_type": "regulation",
+      "language": "en",
+      "binding_status": "soft_law",
+      "effective_date": "2023-01-01"
+    }
+  }
+}

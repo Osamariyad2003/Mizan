@@ -15,6 +15,13 @@ Dataset format, one JSON object per line::
 A question counts as a hit when a retrieved chunk matches *either* expectation,
 so a dataset can be written from memory without knowing the chunk boundaries.
 
+``--judge`` scores answer quality instead of retrieval: it runs the full
+pipeline (retrieve + generate) on each question and asks the configured model to
+rate context relevance, groundedness and answer relevance on a 1-5 scale. A
+judge is a noisy instrument -- it shares the generator's blind spots and its
+scores are only comparable between runs of the same rubric -- so treat the
+numbers as a regression signal, not ground truth.
+
 ``--generate`` builds a starter dataset by asking the configured model (Gemini
 or Claude) to write questions from sampled chunks (needs an API key). Synthetic questions are a starting point, not
 a substitute for real user queries -- they are drawn from the same text the
@@ -52,6 +59,8 @@ class Case:
     expected_text: str | None = None
     kind: str = "all"
     match_all: bool = False  # require source AND text, not either
+    reference_answer: str | None = None
+    judge_only: bool = False  # no retrieval expectations; scorable only by --judge
 
     def matches(self, hit: RetrievedChunk) -> bool:
         source_ok = bool(self.expected_source) and (
@@ -63,7 +72,7 @@ class Case:
         return source_ok or text_ok
 
     def is_usable(self) -> bool:
-        return bool(self.expected_source or self.expected_text)
+        return bool(self.expected_source or self.expected_text or self.reference_answer)
 
 
 def load_dataset(path: Path) -> list[Case]:
@@ -82,10 +91,13 @@ def load_dataset(path: Path) -> list[Case]:
             expected_text=row.get("expected_text"),
             kind=row.get("kind", "all"),
             match_all=row.get("match") == "all",
+            reference_answer=row.get("reference_answer"),
         )
+        case.judge_only = not (case.expected_source or case.expected_text)
         if not case.is_usable():
             raise SystemExit(
-                f"{path}:{line_no}: needs expected_source or expected_text to be scorable"
+                f"{path}:{line_no}: needs expected_source or expected_text (retrieval) "
+                f"or reference_answer (--judge) to be scorable"
             )
         cases.append(case)
     return cases
@@ -170,6 +182,12 @@ def evaluate(
 ) -> list[Metrics]:
     """Score each mode overall, and per question kind (ar / en / article)."""
     results = []
+    cases = [c for c in cases if not c.judge_only]
+    if not cases:
+        raise SystemExit(
+            "Every case is judge-only (no expected_source / expected_text). "
+            "Score these with --judge."
+        )
     kinds = sorted({c.kind for c in cases}) if by_kind else []
     # Build the lexical index and load the embedder before timing anything:
     # both are one-off startup costs, not per-query latency. (_retrieve swaps
@@ -243,6 +261,278 @@ def print_report(results: Sequence[Metrics], top_k: int) -> None:
     )
 
 
+# --------------------------------------------------------------------------
+# Answer judging (LLM-as-judge)
+# --------------------------------------------------------------------------
+
+JUDGE_SYSTEM = """You are an impartial evaluator auditing a Retrieval-Augmented \
+Generation (RAG) system.
+Score the response strictly on the inputs provided below using a 1-5 scale
+(1 = Very Poor, 5 = Excellent). Do not assume facts outside the provided context
+unless explicitly marked as general knowledge.
+
+### Evaluation Criteria
+1. **Context Relevance (1-5):** Does the retrieved context contain the facts needed
+   to answer the user question without excessive noise?
+2. **Groundedness / Faithfulness (1-5):** Is every factual claim in the generated
+   answer directly supported by the retrieved context? Penalize hallucinations or
+   unsupported extrapolations.
+3. **Answer Relevance & Completeness (1-5):** Does the answer directly address all
+   parts of the user question and stay consistent with the reference answer (if
+   provided)?
+
+### Output Format (JSON only)
+{
+  "context_relevance": { "score": 1-5, "reason": "concise explanation" },
+  "groundedness": { "score": 1-5, "reason": "concise explanation" },
+  "answer_relevance": { "score": 1-5, "reason": "concise explanation" },
+  "overall_pass": true or false,
+  "summary": "one-sentence verdict"
+}
+
+Output the JSON object and nothing else -- no prose, no code fence."""
+
+JUDGE_TEMPLATE = """### Inputs
+- **User Question:** {question}
+- **Retrieved Context:**
+{context}
+- **Generated Answer:** {answer}
+- **Reference / Ground Truth Answer (optional):** {reference}"""
+
+CRITERIA = ("context_relevance", "groundedness", "answer_relevance")
+
+
+@dataclass
+class Verdict:
+    """One judged question. ``error`` set means the judge could not be scored."""
+
+    question: str
+    scores: dict[str, int] = None  # type: ignore[assignment]
+    reasons: dict[str, str] = None  # type: ignore[assignment]
+    overall_pass: bool = False
+    summary: str = ""
+    retrieval_hit: bool | None = None  # None when the case has no expectations
+    n_sources: int = 0
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.scores is None:
+            self.scores = {}
+        if self.reasons is None:
+            self.reasons = {}
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def _context_block(hits: Sequence[RetrievedChunk], char_cap: int = 2000) -> str:
+    """The passages exactly as the generator saw them, numbered for citation."""
+    if not hits:
+        return "(no passages retrieved)"
+    parts = []
+    for i, hit in enumerate(hits, 1):
+        text = hit.text.strip()
+        if len(text) > char_cap:
+            text = text[:char_cap] + " ..."
+        parts.append(f"[{i}] source: {hit.chunk.source}\n{text}")
+    return "\n\n".join(parts)
+
+
+def _parse_verdict(raw: str) -> dict[str, Any]:
+    """Pull the JSON object out of a judge reply, fence or stray prose included."""
+    text = raw.strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError(f"no JSON object in judge reply: {text[:120]!r}")
+    return json.loads(text[start : end + 1])
+
+
+def _score_of(payload: dict[str, Any], key: str) -> tuple[int, str]:
+    """Accept both {"score": n, "reason": s} and a bare number."""
+    field_value = payload.get(key)
+    if isinstance(field_value, dict):
+        score, reason = field_value.get("score"), str(field_value.get("reason", ""))
+    else:
+        score, reason = field_value, ""
+    if isinstance(score, str):
+        score = score.strip()
+    try:
+        score = int(round(float(score)))
+    except (TypeError, ValueError):
+        raise ValueError(f"judge gave no numeric score for {key}: {field_value!r}")
+    if not 1 <= score <= 5:
+        raise ValueError(f"judge score for {key} out of range: {score}")
+    return score, reason
+
+
+def judge_case(
+    rag: RAGPipeline,
+    backend: Any,
+    case: Case,
+    top_k: int,
+    rerank: bool | None,
+    judge_backend: Any | None = None,
+) -> Verdict:
+    """Answer one question with the real pipeline, then score that answer."""
+    verdict = Verdict(question=case.question)
+    try:
+        answer = rag.ask(case.question, top_k=top_k, rerank=rerank)
+    except Exception as exc:  # noqa: BLE001 - one bad question must not end the run
+        verdict.error = f"generation failed: {backend.describe_error(exc)}"
+        return verdict
+
+    verdict.n_sources = len(answer.sources)
+    if not case.judge_only:
+        verdict.retrieval_hit = any(case.matches(hit) for hit in answer.sources)
+
+    prompt = JUDGE_TEMPLATE.format(
+        question=case.question,
+        context=_context_block(answer.sources),
+        answer=answer.text.strip() or "(empty answer)",
+        reference=case.reference_answer or "(none provided)",
+    )
+    scorer = judge_backend or backend
+    try:
+        reply = scorer.complete(
+            [JUDGE_SYSTEM],
+            [{"role": "user", "content": prompt}],
+            max_tokens=1200,
+            effort="low",
+        )
+        if reply.refused:
+            verdict.error = f"judge refused: {reply.refusal_detail or 'no detail'}"
+            return verdict
+        payload = _parse_verdict(reply.text)
+        for key in CRITERIA:
+            score, reason = _score_of(payload, key)
+            verdict.scores[key] = score
+            verdict.reasons[key] = reason
+        verdict.overall_pass = bool(payload.get("overall_pass"))
+        verdict.summary = str(payload.get("summary", ""))
+    except Exception as exc:  # noqa: BLE001
+        verdict.error = f"judge failed: {exc}"
+    return verdict
+
+
+def judge_report(
+    rag: RAGPipeline,
+    cases: Sequence[Case],
+    top_k: int,
+    rerank: bool | None = None,
+    limit: int | None = None,
+    out_path: Path | None = None,
+    judge_model: str | None = None,
+    judge_provider: str | None = None,
+) -> list[Verdict]:
+    from dataclasses import replace
+    from rag.llm import get_backend
+
+    backend = get_backend(rag.config)
+    judge_backend = backend
+    if judge_model or judge_provider:
+        judge_cfg = replace(
+            rag.config,
+            model=judge_model or rag.config.model,
+            llm_provider=judge_provider or rag.config.llm_provider,
+        )
+        judge_backend = get_backend(judge_cfg)
+
+    selected = list(cases)[:limit] if limit else list(cases)
+    print(
+        f"Judging {len(selected)} answers: generator={backend.name}/{backend.model}, "
+        f"judge={judge_backend.name}/{judge_backend.model} "
+        f"(top_k={top_k}, rerank={bool(rerank)})..."
+    )
+
+    verdicts: list[Verdict] = []
+    for i, case in enumerate(selected, 1):
+        verdict = judge_case(rag, backend, case, top_k, rerank, judge_backend=judge_backend)
+        verdicts.append(verdict)
+        if verdict.ok:
+            marks = "/".join(str(verdict.scores[k]) for k in CRITERIA)
+            flag = "PASS" if verdict.overall_pass else "FAIL"
+            print(f"  [{i}/{len(selected)}] {marks} {flag}  {case.question[:60]}")
+        else:
+            print(f"  [{i}/{len(selected)}] ----  {verdict.error}")
+
+    print_judge_report(verdicts)
+    if out_path:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            for verdict in verdicts:
+                fh.write(
+                    json.dumps(
+                        {
+                            "question": verdict.question,
+                            "scores": verdict.scores,
+                            "reasons": verdict.reasons,
+                            "overall_pass": verdict.overall_pass,
+                            "summary": verdict.summary,
+                            "retrieval_hit": verdict.retrieval_hit,
+                            "n_sources": verdict.n_sources,
+                            "error": verdict.error,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        print(f"Wrote {len(verdicts)} verdicts to {out_path}")
+    return verdicts
+
+
+def print_judge_report(verdicts: Sequence[Verdict]) -> None:
+    scored = [v for v in verdicts if v.ok]
+    print(f"\n{'criterion'.ljust(22)}{'mean':>8}{'min':>6}{'<=2':>6}{'n':>6}")
+    print("-" * 48)
+    if not scored:
+        print("no verdicts scored")
+    for key in CRITERIA:
+        values = [v.scores[key] for v in scored if key in v.scores]
+        if not values:
+            continue
+        low = sum(1 for value in values if value <= 2)
+        print(
+            f"{key.replace('_', ' ').ljust(22)}"
+            f"{sum(values) / len(values):>8.2f}{min(values):>6}{low:>6}{len(values):>6}"
+        )
+    if scored:
+        passed = sum(1 for v in scored if v.overall_pass)
+        print(f"\noverall_pass: {passed}/{len(scored)} ({passed / len(scored):.0%})")
+    failed = [v for v in verdicts if not v.ok]
+    if failed:
+        print(f"unscored: {len(failed)} (judge or generation error)")
+
+    # Retrieval is the usual cause of a low groundedness score, so show the
+    # overlap rather than leaving the two runs to be compared by hand.
+    checked = [v for v in scored if v.retrieval_hit is not None]
+    if checked:
+        hits = sum(1 for v in checked if v.retrieval_hit)
+        print(f"expected passage retrieved: {hits}/{len(checked)}")
+        groundless = [v for v in checked if not v.retrieval_hit and v.scores.get("groundedness", 0) >= 4]
+        if groundless:
+            print(
+                f"  {len(groundless)} answer(s) scored >=4 on groundedness without the "
+                "expected passage -- check the expectations or the judge"
+            )
+
+    for verdict in scored:
+        if verdict.overall_pass:
+            continue
+        print(f"\nFAIL  {verdict.question}")
+        print(f"      {verdict.summary}")
+        for key in CRITERIA:
+            if verdict.scores.get(key, 5) <= 3 and verdict.reasons.get(key):
+                print(f"      {key}={verdict.scores[key]}: {verdict.reasons[key]}")
+
+    print(
+        "\ncontext relevance  the retrieved passages contained what the question needed\n"
+        "groundedness       every claim in the answer traces to those passages\n"
+        "answer relevance   the answer addressed the whole question\n"
+        "Scores come from a model, not a person: compare runs, not absolutes."
+    )
+
+
 GENERATE_SYSTEM = """You write evaluation questions for a document retrieval system.
 
 Given an excerpt, write ONE specific question that the excerpt answers and that
@@ -288,7 +578,23 @@ def generate_dataset(rag: RAGPipeline, out_path: Path, n: int, seed: int = 0) ->
     print(f"\nWrote {len(rows)} cases to {out_path}")
 
 
+def _widen_stdout() -> None:
+    """Let an Arabic question reach a cp1252 console without killing the run.
+
+    Most of the test set is Arabic, and a Windows console defaults to a codepage
+    that cannot encode it: every path here that echoes a question would raise
+    UnicodeEncodeError mid-report. Replacing the unencodable characters loses a
+    little legibility in that one terminal and keeps the numbers.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main() -> None:
+    _widen_stdout()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", type=Path, default=Path("eval/laws_questions.jsonl"))
     parser.add_argument("--show-misses", action="store_true",
@@ -299,6 +605,20 @@ def main() -> None:
                         choices=list(MODES), help="Retrieval modes to compare.")
     parser.add_argument("--sweep", action="store_true",
                         help="Sweep dense:bm25 fusion weights instead of comparing modes.")
+    parser.add_argument("--judge", action="store_true",
+                        help="Score answer quality (context relevance, groundedness, "
+                             "answer relevance) with the configured model instead of "
+                             "comparing retrieval modes. Uses the API.")
+    parser.add_argument("--judge-limit", type=int, default=None, metavar="N",
+                        help="Judge only the first N cases (each one costs two calls).")
+    parser.add_argument("--judge-rerank", action="store_true",
+                        help="Rerank before answering while judging.")
+    parser.add_argument("--judge-out", type=Path, default=None, metavar="PATH",
+                        help="Write one JSON verdict per line to PATH.")
+    parser.add_argument("--judge-model", type=str, default=None,
+                        help="Model id for the judge (recommended to differ from generator).")
+    parser.add_argument("--judge-provider", type=str, default=None,
+                        help="Provider for the judge: gemini | claude | openrouter.")
     parser.add_argument("--generate", type=int, metavar="N",
                         help="Generate N synthetic cases into --dataset and exit (uses the API).")
     args = parser.parse_args()
@@ -329,6 +649,19 @@ def main() -> None:
             raise SystemExit("Weight sweep needs a dense index; nothing to weigh against BM25.")
         print_report(sweep_weights(rag, cases, args.top_k), args.top_k)
         print("\nSet the winner with RAG_DENSE_WEIGHT / RAG_LEXICAL_WEIGHT.")
+        return
+
+    if args.judge:
+        judge_report(
+            rag,
+            cases,
+            args.top_k,
+            rerank=args.judge_rerank or None,
+            limit=args.judge_limit,
+            out_path=args.judge_out,
+            judge_model=args.judge_model,
+            judge_provider=args.judge_provider,
+        )
         return
 
     results = evaluate(rag, cases, args.top_k, args.modes)

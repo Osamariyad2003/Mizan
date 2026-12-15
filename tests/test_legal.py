@@ -130,3 +130,15 @@ def test_chunk_offsets_still_map_back_to_the_source(tmp_path):
     doc = _doc(_law(10))
     for chunk in chunk_document(doc, cfg):
         assert doc.text[chunk.char_start : chunk.char_end].strip() == chunk.text
+
+
+def test_rtl_paren_and_arabic_indic_article_headings():
+    text = "\n\n".join([f"){i}{MADDA}\nنص المادة رقم {i}." for i in range(1, 7)])
+    assert [a.number for a in find_articles(text)] == [1, 2, 3, 4, 5, 6]
+
+    indic_digits = ["١", "٢", "٣", "٤", "٥", "٦"]
+    indic_text = "\n\n".join(f"{MADDA} {d}- نص المادة رقم {d}." for d in indic_digits)
+    assert [a.number for a in find_articles(indic_text)] == [1, 2, 3, 4, 5, 6]
+
+    cbj_text = "\n\n".join(f"{MADDA} ){d}(:-\nنص المادة رقم {d}." for d in indic_digits)
+    assert [a.number for a in find_articles(cbj_text)] == [1, 2, 3, 4, 5, 6]

@@ -23,12 +23,57 @@ from .legal import find_articles
 from .loaders import Document
 
 _MADDA = "\u0627\u0644\u0645\u0627\u062F\u0629"  # al-madda, "article"
+_PREAMBLE_AR = "\u0627\u0644\u062F\u064A\u0628\u0627\u062C\u0629"
+
+# Document metadata keys propagated onto every chunk so retrieval filters and
+# generation prompts can reason over jurisdiction, instrument type, and status.
+_PROPAGATED_META_KEYS = (
+    "jurisdiction",
+    "country",
+    "instrument_type",
+    "language",
+    "effective_date",
+    "binding_status",
+    "treaty_id",
+    "domain",
+)
 
 _PARA_RE = re.compile(r"\n\s*\n")
 _LINE_RE = re.compile(r"\n")
 # Sentence end for Latin plus Arabic full stop / question mark.
 _SENT_RE = re.compile(r"(?<=[.!?\u061F\u06D4])\s+")
 _WORD_RE = re.compile(r"\s+")
+_AR_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def _doc_chunk_metadata(doc: Document) -> dict[str, Any]:
+    meta: dict[str, Any] = {"format": doc.metadata.get("format", "txt")}
+    for key in _PROPAGATED_META_KEYS:
+        val = doc.metadata.get(key)
+        if val not in (None, ""):
+            meta[key] = val
+    return meta
+
+
+def _effective_chunk_tokens(text: str, config: Config) -> int:
+    """Cap non-Arabic chunks below ``embed_max_tokens`` when ``chunk_tokens`` is inflated for Arabic.
+
+    ``cl100k_base`` counts ~3x more tokens for Arabic than ``bge-m3``, so an
+    Arabic corpus sets ``chunk_tokens=1200``. Applying 1200 to English or French
+    international treaties would silently truncate them at 512 tokens inside
+    the embedder and reranker.
+    """
+    budget = config.chunk_tokens
+    if budget <= config.embed_max_tokens:
+        return budget
+    sample = text[:2000]
+    letters = sum(1 for ch in sample if ch.isalpha())
+    if not letters:
+        return budget
+    ar_letters = len(_AR_CHAR_RE.findall(sample))
+    if ar_letters / letters < 0.25:
+        return max(128, config.embed_max_tokens - 32)
+    return budget
 
 
 @lru_cache(maxsize=1)
@@ -86,7 +131,12 @@ class Chunk:
             pages = self.pages[0] if len(self.pages) == 1 else f"{self.pages[0]}-{self.pages[-1]}"
         article = self.metadata.get("article")
         if article:
-            where = f"{name} \u2014 {_MADDA} {article}"
+            unit = self.metadata.get("unit") or _MADDA
+            where = f"{name} \u2014 {unit} {article}"
+            return f"{where} (p.{pages})" if pages else where
+        if self.metadata.get("preamble"):
+            label = _PREAMBLE_AR if _AR_CHAR_RE.search(name) else "Preamble"
+            where = f"{name} \u2014 {label}"
             return f"{where} (p.{pages})" if pages else where
         if pages:
             return f"{name} p.{pages}"
@@ -151,7 +201,9 @@ def chunk_document(doc: Document, config: Config = DEFAULT_CONFIG) -> list[Chunk
     if articles:
         return _article_chunks(doc, articles, config)
     header = doc.title if config.context_headers else ""
-    return _window_chunks(doc, config, 0, len(doc.text), header=header)
+    return _window_chunks(
+        doc, config, 0, len(doc.text), header=header, metadata=_doc_chunk_metadata(doc)
+    )
 
 
 def _article_chunks(doc: Document, articles: list, config: Config) -> list[Chunk]:
@@ -165,14 +217,23 @@ def _article_chunks(doc: Document, articles: list, config: Config) -> list[Chunk
     own heading inside the chunk text, so attribution survives packing.
     """
     chunks: list[Chunk] = []
-    fmt = doc.metadata.get("format", "txt")
+    base_meta = _doc_chunk_metadata(doc)
 
-    # Preamble before Article 1 (title page, enacting formula).
-    if doc.text[: articles[0].start].strip():
+    # Preamble before Article 1 (title page, enacting formula, treaty recitals).
+    preamble_text = doc.text[: articles[0].start]
+    if preamble_text.strip():
+        is_preamble = bool(re.search(r"\bpreamble\b|\bwhereas\b|" + _PREAMBLE_AR, preamble_text, re.IGNORECASE))
+        preamble_meta = {**base_meta, **({"preamble": True} if is_preamble else {})}
+        preamble_label = (_PREAMBLE_AR if _AR_CHAR_RE.search(doc.title or preamble_text) else "Preamble")
+        preamble_header = (
+            f"{doc.title} \u2014 {preamble_label}" if (config.context_headers and is_preamble)
+            else (doc.title if config.context_headers else "")
+        )
         chunks.extend(
             _window_chunks(
                 doc, config, 0, articles[0].start,
-                header=doc.title if config.context_headers else "",
+                header=preamble_header,
+                metadata=preamble_meta,
             )
         )
 
@@ -181,11 +242,13 @@ def _article_chunks(doc: Document, articles: list, config: Config) -> list[Chunk
         start, end = first.start, last.end
         body = doc.text[start:end]
         label = first.label if len(group) == 1 else f"{first.label}-{last.label}"
+        unit = first.unit or _MADDA
         topics = list(dict.fromkeys(a.topic for a in group if a.topic))[:3]
-        parts = [doc.title, f"{_MADDA} {label}", " / ".join(topics)]
+        parts = [doc.title, f"{unit} {label}", " / ".join(topics)]
         header = " \u2014 ".join(p for p in parts if p) if config.context_headers else ""
         meta = {
-            "format": fmt,
+            **base_meta,
+            "unit": unit,
             "article": label,
             "article_number": first.number,
             "articles": [a.label for a in group],
@@ -194,7 +257,8 @@ def _article_chunks(doc: Document, articles: list, config: Config) -> list[Chunk
             **({"effective": first.effective} if first.effective and len(group) == 1 else {}),
         }
         tokens = count_tokens(body)
-        if tokens <= config.chunk_tokens:
+        max_tokens = _effective_chunk_tokens(body, config)
+        if tokens <= max_tokens:
             ordinal = len(chunks)
             chunks.append(
                 Chunk(
@@ -248,9 +312,10 @@ def _window_chunks(
 ) -> list[Chunk]:
     """Overlapping token windows over ``doc.text[span_start:span_end]``."""
     text = doc.text
+    max_tokens = _effective_chunk_tokens(text[span_start:span_end], config)
     atoms = [
         (span_start + s, span_start + e)
-        for s, e in _atomize(text[span_start:span_end], config.chunk_tokens)
+        for s, e in _atomize(text[span_start:span_end], max_tokens)
     ]
     if not atoms:
         return []
@@ -328,7 +393,7 @@ def _window_chunks(
             buffer, buffer_tokens = overlap_tail()
 
     for atom in sized:
-        if buffer and buffer_tokens + atom[2] > config.chunk_tokens:
+        if buffer and buffer_tokens + atom[2] > max_tokens:
             flush()
         buffer.append(atom)
         buffer_tokens += atom[2]

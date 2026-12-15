@@ -253,6 +253,9 @@ class VectorStore:
                 "format": doc.metadata.get("format"),
                 "chunks": len(doc_chunks),
             }
+            for meta_key in ("jurisdiction", "instrument_type", "language", "binding_status"):
+                if doc.metadata.get(meta_key):
+                    self.sources[doc.source][meta_key] = doc.metadata[meta_key]
             repairs = []
             spacing = doc.metadata.get("arabic_spacing_repaired_pages")
             if spacing:
@@ -330,9 +333,17 @@ class VectorStore:
 
     def stats(self) -> dict[str, Any]:
         by_format: dict[str, int] = {}
+        by_jurisdiction: dict[str, int] = {}
+        by_language: dict[str, int] = {}
         for chunk in self.chunks:
             fmt = chunk.metadata.get("format", "txt")
             by_format[fmt] = by_format.get(fmt, 0) + 1
+            jur = chunk.metadata.get("jurisdiction")
+            if jur:
+                by_jurisdiction[jur] = by_jurisdiction.get(jur, 0) + 1
+            lang = chunk.metadata.get("language")
+            if lang:
+                by_language[lang] = by_language.get(lang, 0) + 1
         tokens = sum(c.token_count for c in self.chunks)
         return {
             "index_dir": str(self.dir),
@@ -344,6 +355,8 @@ class VectorStore:
             "embedder": self.embedder_name,
             "dim": int(np.asarray(self.embeddings).shape[1]) if self.embeddings is not None else None,
             "by_format": by_format,
+            "by_jurisdiction": by_jurisdiction,
+            "by_language": by_language,
         }
 
     def check_fingerprint(self, keys: Sequence[str] | None = None) -> str | None:

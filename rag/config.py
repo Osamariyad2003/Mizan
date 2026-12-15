@@ -131,6 +131,17 @@ class Config:
     embed_query_prefix: str = _env_str("RAG_QUERY_PREFIX", "query: ")
     embed_passage_prefix: str = _env_str("RAG_PASSAGE_PREFIX", "passage: ")
 
+    # --- case analysis -----------------------------------------------------
+    # One model call per issue, so the issue cap is also the cost cap: six
+    # issues is about as many as a narrative genuinely raises, and a run of six
+    # is two calls of overhead plus six of analysis.
+    case_max_issues: int = _env_int("RAG_CASE_MAX_ISSUES", 6)
+    # Fewer passages per issue than a plain answer gets: the issue is already
+    # narrow, and several issues share one context budget in the reader's head.
+    case_top_k: int = _env_int("RAG_CASE_TOP_K", 8)
+    # A narrative is pasted by hand; this bounds what reaches the provider.
+    case_narrative_chars: int = _env_int("RAG_CASE_NARRATIVE_CHARS", 6000)
+
     # --- retrieval ---------------------------------------------------------
     # Most passages to consider for an answer; context_tokens then decides how
     # many of them actually fit.

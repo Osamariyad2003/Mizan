@@ -1,0 +1,103 @@
+{
+  "_defaults": {
+    "jurisdiction": "international",
+    "language": "en",
+    "binding_status": "binding_treaty"
+  },
+  "files": {
+    "UN-Charter-1945.pdf": {
+      "short_title": "Charter of the United Nations and ICJ Statute (1945)",
+      "instrument_type": "charter",
+      "effective_date": "1945-10-24",
+      "treaty_id": "UN Charter"
+    },
+    "UDHR-1948.pdf": {
+      "short_title": "Universal Declaration of Human Rights (1948)",
+      "instrument_type": "declaration",
+      "binding_status": "soft_law",
+      "effective_date": "1948-12-10",
+      "treaty_id": "A/RES/217(III)"
+    },
+    "New-York-Convention-Arbitration-1958.pdf": {
+      "short_title": "New York Convention on Foreign Arbitral Awards (1958)",
+      "instrument_type": "treaty",
+      "effective_date": "1959-06-07",
+      "treaty_id": "UNTS 330/38"
+    },
+    "Vienna-Convention-Diplomatic-Relations-1961.pdf": {
+      "short_title": "Vienna Convention on Diplomatic Relations (1961)",
+      "instrument_type": "treaty",
+      "effective_date": "1964-04-24",
+      "treaty_id": "UNTS 500/95"
+    },
+    "Vienna-Convention-Consular-Relations-1963.pdf": {
+      "short_title": "Vienna Convention on Consular Relations (1963)",
+      "instrument_type": "treaty",
+      "effective_date": "1967-03-19",
+      "treaty_id": "UNTS 596/261"
+    },
+    "ICCPR-1966.pdf": {
+      "short_title": "International Covenant on Civil and Political Rights (1966)",
+      "instrument_type": "treaty",
+      "effective_date": "1976-03-23",
+      "treaty_id": "UNTS 999/171"
+    },
+    "ICESCR-1966.pdf": {
+      "short_title": "International Covenant on Economic, Social and Cultural Rights (1966)",
+      "instrument_type": "treaty",
+      "effective_date": "1976-01-03",
+      "treaty_id": "UNTS 993/3"
+    },
+    "Vienna-Convention-Law-of-Treaties-1969.pdf": {
+      "short_title": "Vienna Convention on the Law of Treaties (1969)",
+      "instrument_type": "treaty",
+      "effective_date": "1980-01-27",
+      "treaty_id": "UNTS 1155/331"
+    },
+    "CISG-1980.pdf": {
+      "short_title": "UN Convention on Contracts for the International Sale of Goods (CISG, 1980)",
+      "instrument_type": "treaty",
+      "effective_date": "1988-01-01",
+      "treaty_id": "UNTS 1489/3"
+    },
+    "UNCLOS-1982.pdf": {
+      "short_title": "UN Convention on the Law of the Sea (UNCLOS, 1982)",
+      "instrument_type": "treaty",
+      "effective_date": "1994-11-16",
+      "treaty_id": "UNTS 1833/3"
+    },
+    "Convention-Against-Torture-1984.pdf": {
+      "short_title": "Convention Against Torture (CAT, 1984)",
+      "instrument_type": "treaty",
+      "effective_date": "1987-06-26",
+      "treaty_id": "UNTS 1465/85"
+    },
+    "Rome-Statute-ICC-1998.pdf": {
+      "short_title": "Rome Statute of the International Criminal Court (1998)",
+      "instrument_type": "statute",
+      "effective_date": "2002-07-01",
+      "treaty_id": "UNTS 2187/3"
+    },
+    "UNCITRAL-Model-Law-Arbitration-2006.pdf": {
+      "short_title": "UNCITRAL Model Law on International Commercial Arbitration (1985/2006)",
+      "instrument_type": "model_law",
+      "binding_status": "model_law",
+      "effective_date": "2006-07-07",
+      "treaty_id": "UNCITRAL-ML-2006"
+    },
+    "CEDAW-1979.pdf": {
+      "short_title": "Convention on the Elimination of All Forms of Discrimination against Women (CEDAW, 1979)",
+      "instrument_type": "treaty",
+      "effective_date": "1981-09-03",
+      "treaty_id": "UNTS 1249/13",
+      "domain": "family"
+    },
+    "Hague-Child-Abduction-1980.pdf": {
+      "short_title": "Hague Convention on Civil Aspects of International Child Abduction (1980)",
+      "instrument_type": "treaty",
+      "effective_date": "1983-12-01",
+      "treaty_id": "UNTS 1343/89",
+      "domain": "family"
+    }
+  }
+}

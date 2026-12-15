@@ -1,0 +1,24 @@
+{
+  "_defaults": {
+    "domain": "anticorruption"
+  },
+  "files": {
+    "UNCAC-2003.pdf": {
+      "short_title": "United Nations Convention against Corruption (UNCAC, 2003)",
+      "jurisdiction": "international",
+      "instrument_type": "treaty",
+      "language": "en",
+      "binding_status": "binding_treaty",
+      "effective_date": "2005-12-14",
+      "treaty_id": "UNTS 2349/41"
+    },
+    "قانون-مكافحة-غسل-الأموال.pdf": {
+      "short_title": "قانون مكافحة غسل الأموال وتمويل الإرهاب رقم 46 لسنة 2007 وتعديلاته",
+      "jurisdiction": "jordan",
+      "instrument_type": "statute",
+      "language": "ar",
+      "binding_status": "national_statute",
+      "effective_date": "2007-06-17"
+    }
+  }
+}

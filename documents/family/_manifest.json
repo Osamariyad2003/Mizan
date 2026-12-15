@@ -1,0 +1,19 @@
+{
+  "_defaults": {
+    "jurisdiction": "jordan",
+    "instrument_type": "statute",
+    "language": "ar",
+    "binding_status": "national_statute",
+    "domain": "family"
+  },
+  "files": {
+    "قانون-الأحوال-الشخصية-2019.pdf": {
+      "short_title": "قانون الأحوال الشخصية رقم 15 لسنة 2019",
+      "effective_date": "2019-07-02"
+    },
+    "قانون-التنفيذ-الشرعي-2013.pdf": {
+      "short_title": "قانون التنفيذ الشرعي رقم 10 لسنة 2013",
+      "effective_date": "2013-04-01"
+    }
+  }
+}

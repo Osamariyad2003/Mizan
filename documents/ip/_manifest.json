@@ -1,0 +1,26 @@
+{
+  "_defaults": {
+    "jurisdiction": "international",
+    "instrument_type": "treaty",
+    "language": "en",
+    "binding_status": "binding_treaty",
+    "domain": "ip-media"
+  },
+  "files": {
+    "TRIPS-Agreement-1994.pdf": {
+      "short_title": "WTO Agreement on Trade-Related Aspects of Intellectual Property Rights (TRIPS, 1994)",
+      "effective_date": "1995-01-01",
+      "treaty_id": "UNTS 1869/299"
+    },
+    "Berne-Convention-Copyright.txt": {
+      "short_title": "Berne Convention for the Protection of Literary and Artistic Works (1971/1979)",
+      "effective_date": "1974-12-15",
+      "treaty_id": "UNTS 1161/3"
+    },
+    "Paris-Convention-Industrial-Property.txt": {
+      "short_title": "Paris Convention for the Protection of Industrial Property (1967/1979)",
+      "effective_date": "1970-04-26",
+      "treaty_id": "UNTS 828/305"
+    }
+  }
+}
